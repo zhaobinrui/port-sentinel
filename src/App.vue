@@ -9,6 +9,7 @@ type SortDirection = "asc" | "desc";
 type LightThemeName = "forest" | "ocean";
 type EffectiveThemeName = LightThemeName | "midnight";
 type AppearanceMode = "system" | "light" | "dark";
+type RefreshInterval = 3 | 5 | 10 | 30;
 
 interface PortInfo {
   protocol: "TCP" | "UDP";
@@ -41,10 +42,13 @@ interface ContextMenuState {
   port: DisplayPortInfo | null;
 }
 
+// Keep storage keys stable. Renaming one silently resets that part of the user's
+// preferences, so add migrations in loadPreferences before changing a key.
 const FAVORITES_STORAGE_KEY = "port-sentinel.favorite-services";
 const THEME_STORAGE_KEY = "port-sentinel.theme";
 const APPEARANCE_STORAGE_KEY = "port-sentinel.appearance";
 const SORT_STORAGE_KEY = "port-sentinel.sort";
+const SETTINGS_STORAGE_KEY = "port-sentinel.settings";
 
 const ports = ref<PortInfo[]>([]);
 const query = ref("");
@@ -66,6 +70,9 @@ const terminating = ref(false);
 const error = ref("");
 const toast = ref("");
 const autoRefresh = ref(true);
+const refreshInterval = ref<RefreshInterval>(5);
+const compactRows = ref(false);
+const showSystemApplications = ref(true);
 const lastUpdated = ref<Date | null>(null);
 const confirmTarget = ref<PortInfo | null>(null);
 const contextMenu = ref<ContextMenuState>({
@@ -78,6 +85,8 @@ let refreshTimer: number | undefined;
 let toastTimer: number | undefined;
 let systemThemeQuery: MediaQueryList | undefined;
 
+// Appearance is resolved in one place so system theme changes and manual
+// overrides always produce the same data-theme value used by CSS.
 const effectiveTheme = computed<EffectiveThemeName>(() => {
   const useDark =
     appearanceMode.value === "dark" ||
@@ -85,6 +94,8 @@ const effectiveTheme = computed<EffectiveThemeName>(() => {
   return useDark ? "midnight" : lightTheme.value;
 });
 
+// Manual favorites are a presentation-layer override. The backend remains the
+// source of truth for process ownership, category, and termination permission.
 const displayPorts = computed<DisplayPortInfo[]>(() =>
   ports.value.map((port) => {
     const favorite = favoriteServices.value.find(
@@ -100,6 +111,8 @@ const displayPorts = computed<DisplayPortInfo[]>(() =>
   }),
 );
 
+// Filtering and sorting are intentionally derived from displayPorts. Manual
+// favorites stay pinned even when the user selects an explicit numeric sort.
 const filteredPorts = computed(() => {
   const keyword = query.value.trim().toLowerCase();
 
@@ -107,6 +120,9 @@ const filteredPorts = computed(() => {
     .filter((port) => {
       const matchesProtocol =
         protocol.value === "ALL" || port.protocol === protocol.value;
+      const matchesVisibility =
+        showSystemApplications.value ||
+        port.serviceCategory !== "system_application";
       const matchesCategory =
         category.value === "ALL" ||
         (category.value === "COMMON" && port.isCommonService) ||
@@ -123,7 +139,12 @@ const filteredPorts = computed(() => {
         String(port.localPort).includes(keyword) ||
         String(port.pid).includes(keyword);
 
-      return matchesProtocol && matchesCategory && matchesKeyword;
+      return (
+        matchesProtocol &&
+        matchesVisibility &&
+        matchesCategory &&
+        matchesKeyword
+      );
     })
     .sort((left, right) => {
       const pinnedOrder =
@@ -152,7 +173,16 @@ const systemCount = computed(
       (port) => port.serviceCategory === "system_application",
     ).length,
 );
+const favoriteServiceRows = computed(() =>
+  favoriteServices.value.map((service) => ({
+    ...service,
+    matchCount: ports.value.filter((port) => port.localPort === service.port)
+      .length,
+  })),
+);
 
+// Port scanning runs in Rust because browser APIs cannot safely or completely
+// inspect local listeners. Do not replace this with shell commands from input.
 async function refreshPorts() {
   if (loading.value) return;
   loading.value = true;
@@ -169,11 +199,16 @@ async function refreshPorts() {
   }
 }
 
+// Always clear the previous timer before scheduling. Settings watchers call
+// this function whenever the enabled state or interval changes.
 function scheduleRefresh() {
   window.clearInterval(refreshTimer);
   refreshTimer = undefined;
   if (autoRefresh.value) {
-    refreshTimer = window.setInterval(refreshPorts, 5000);
+    refreshTimer = window.setInterval(
+      refreshPorts,
+      refreshInterval.value * 1000,
+    );
   }
 }
 
@@ -240,6 +275,8 @@ function removeFavoriteService(id: string) {
   if (service) showToast(`已移除常用服务 ${service.name}`);
 }
 
+// Preferences are local-only and may contain stale or malformed data after an
+// upgrade. Validate every persisted field before applying it to reactive state.
 function loadPreferences() {
   try {
     const storedFavorites = JSON.parse(
@@ -280,12 +317,39 @@ function loadPreferences() {
       sortKey.value = storedSort.key;
       sortDirection.value = storedSort.direction;
     }
+
+    const storedSettings = JSON.parse(
+      localStorage.getItem(SETTINGS_STORAGE_KEY) || "null",
+    ) as {
+      autoRefresh?: boolean;
+      refreshInterval?: number;
+      compactRows?: boolean;
+      showSystemApplications?: boolean;
+    } | null;
+    if (storedSettings) {
+      if (typeof storedSettings.autoRefresh === "boolean") {
+        autoRefresh.value = storedSettings.autoRefresh;
+      }
+      if ([3, 5, 10, 30].includes(storedSettings.refreshInterval ?? 0)) {
+        refreshInterval.value =
+          storedSettings.refreshInterval as RefreshInterval;
+      }
+      if (typeof storedSettings.compactRows === "boolean") {
+        compactRows.value = storedSettings.compactRows;
+      }
+      if (typeof storedSettings.showSystemApplications === "boolean") {
+        showSystemApplications.value =
+          storedSettings.showSystemApplications;
+      }
+    }
   } catch {
     localStorage.removeItem(FAVORITES_STORAGE_KEY);
     localStorage.removeItem(SORT_STORAGE_KEY);
   }
 }
 
+// Clamp the menu to the visible window. The menu is fixed-positioned and must
+// not cause the application-level scrollbar to return.
 function openContextMenu(event: MouseEvent, port: DisplayPortInfo) {
   const menuWidth = 240;
   const menuHeight = 330;
@@ -307,6 +371,8 @@ function requestTermination() {
   if (port?.canTerminate) confirmTarget.value = port;
 }
 
+// Clipboard writes can be unavailable in a WebView permission context, so keep
+// the hidden-textarea fallback for packaged builds.
 async function copyText(value: string, label: string) {
   closeContextMenu();
   try {
@@ -358,6 +424,8 @@ async function terminateSelectedProcess() {
 
   terminating.value = true;
   try {
+    // The Rust command re-reads PID, path, UID, and process category before
+    // sending SIGTERM. Frontend canTerminate is only a UI hint, not security.
     await invoke("terminate_process", {
       pid: target.pid,
       expectedProcessName: target.processName,
@@ -396,6 +464,7 @@ function handleEscape(event: KeyboardEvent) {
 }
 
 onMounted(() => {
+  // Load persisted settings before the first timer is created.
   loadPreferences();
   systemThemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
   systemPrefersDark.value = systemThemeQuery.matches;
@@ -421,6 +490,24 @@ watch([sortKey, sortDirection], ([key, direction]) =>
   localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify({ key, direction })),
 );
 
+// Persist grouped behavioral settings together and immediately rebuild the
+// refresh timer so the UI and runtime behavior cannot drift apart.
+watch(
+  [autoRefresh, refreshInterval, compactRows, showSystemApplications],
+  ([enabled, interval, compact, showSystem]) => {
+    localStorage.setItem(
+      SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        autoRefresh: enabled,
+        refreshInterval: interval,
+        compactRows: compact,
+        showSystemApplications: showSystem,
+      }),
+    );
+    scheduleRefresh();
+  },
+);
+
 onBeforeUnmount(() => {
   window.clearInterval(refreshTimer);
   window.clearTimeout(toastTimer);
@@ -436,7 +523,11 @@ function handleSystemThemeChange(event: MediaQueryListEvent) {
 </script>
 
 <template>
-  <main class="app-shell" :data-theme="effectiveTheme">
+  <main
+    class="app-shell"
+    :class="{ 'compact-rows': compactRows }"
+    :data-theme="effectiveTheme"
+  >
     <header class="topbar">
       <div>
         <p class="eyebrow">SERVICE & PORT MONITOR</p>
@@ -531,26 +622,45 @@ function handleSystemThemeChange(event: MediaQueryListEvent) {
             @click="toggleAutoRefresh"
           >
             <span class="switch"><i /></span>
-            5 秒自动刷新
+            {{ refreshInterval }} 秒自动刷新
           </button>
         </div>
       </div>
 
-      <div v-if="favoriteServices.length" class="favorite-list">
-        <span class="favorite-list-label">手动常用</span>
-        <span
-          v-for="service in favoriteServices"
-          :key="service.id"
-          class="favorite-chip"
-        >
-          {{ service.name }} · {{ service.port }}
-          <button
-            :aria-label="`移除 ${service.name}`"
-            @click="removeFavoriteService(service.id)"
+      <div v-if="favoriteServiceRows.length" class="favorite-service-panel">
+        <div class="favorite-service-heading">
+          <div>
+            <strong>手动常用服务</strong>
+            <span>{{ favoriteServiceRows.length }} 项配置</span>
+          </div>
+          <button @click="openFavoriteDialog()">添加</button>
+        </div>
+        <div class="favorite-service-list">
+          <div
+            v-for="service in favoriteServiceRows"
+            :key="service.id"
+            class="favorite-service-row"
           >
-            ×
-          </button>
-        </span>
+            <strong>{{ service.name }}</strong>
+            <span class="mono">{{ service.port }}</span>
+            <span
+              class="favorite-status"
+              :class="{ active: service.matchCount > 0 }"
+            >
+              {{
+                service.matchCount > 0
+                  ? `运行中 · ${service.matchCount} 条`
+                  : "未发现"
+              }}
+            </span>
+            <button
+              :aria-label="`移除 ${service.name}`"
+              @click="removeFavoriteService(service.id)"
+            >
+              移除
+            </button>
+          </div>
+        </div>
       </div>
 
       <div v-if="error" class="error-banner">
@@ -817,6 +927,85 @@ function handleSystemThemeChange(event: MediaQueryListEvent) {
 
         <div class="settings-section">
           <div>
+            <strong>扫描与刷新</strong>
+            <span>控制端口数据的自动更新行为</span>
+          </div>
+          <div class="setting-rows">
+            <label class="setting-row">
+              <span>
+                <strong>自动刷新</strong>
+                <small>按指定时间间隔重新扫描端口</small>
+              </span>
+              <button
+                class="setting-switch"
+                :class="{ active: autoRefresh }"
+                role="switch"
+                :aria-checked="autoRefresh"
+                @click="toggleAutoRefresh"
+              >
+                <i />
+              </button>
+            </label>
+            <label class="setting-row">
+              <span>
+                <strong>刷新频率</strong>
+                <small>频繁扫描会略微增加系统开销</small>
+              </span>
+              <select
+                v-model.number="refreshInterval"
+                :disabled="!autoRefresh"
+                aria-label="自动刷新频率"
+              >
+                <option :value="3">3 秒</option>
+                <option :value="5">5 秒</option>
+                <option :value="10">10 秒</option>
+                <option :value="30">30 秒</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div>
+            <strong>列表显示</strong>
+            <span>调整端口列表的信息密度和内容</span>
+          </div>
+          <div class="setting-rows">
+            <label class="setting-row">
+              <span>
+                <strong>紧凑行高</strong>
+                <small>在同一窗口中显示更多端口记录</small>
+              </span>
+              <button
+                class="setting-switch"
+                :class="{ active: compactRows }"
+                role="switch"
+                :aria-checked="compactRows"
+                @click="compactRows = !compactRows"
+              >
+                <i />
+              </button>
+            </label>
+            <label class="setting-row">
+              <span>
+                <strong>显示系统应用</strong>
+                <small>关闭后隐藏系统应用占用的端口</small>
+              </span>
+              <button
+                class="setting-switch"
+                :class="{ active: showSystemApplications }"
+                role="switch"
+                :aria-checked="showSystemApplications"
+                @click="showSystemApplications = !showSystemApplications"
+              >
+                <i />
+              </button>
+            </label>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <div>
             <strong>明亮皮肤</strong>
             <span>系统或应用处于明亮模式时使用</span>
           </div>
@@ -866,7 +1055,8 @@ function handleSystemThemeChange(event: MediaQueryListEvent) {
 }
 
 * { box-sizing: border-box; }
-body { margin: 0; min-width: 320px; min-height: 100vh; }
+html, body, #app { width: 100%; height: 100%; overflow: hidden; }
+body { margin: 0; min-width: 320px; }
 button, input, select { font: inherit; }
 button { color: inherit; }
 .app-shell {
@@ -886,10 +1076,14 @@ button { color: inherit; }
   --common-row: #fffcf2;
   --common-hover: #fbf4df;
   --overlay: rgba(19,28,24,.36);
+  display: flex;
+  flex-direction: column;
   width: 100%;
-  min-height: 100vh;
+  height: 100%;
+  min-height: 0;
   margin: 0;
   padding: 32px max(30px, calc((100vw - 1180px) / 2)) 24px;
+  overflow: hidden;
   color: var(--text);
   background: radial-gradient(circle at 12% 0%, var(--page-glow), transparent 30%), var(--page);
   transition: color .2s, background .25s;
@@ -930,7 +1124,7 @@ button { color: inherit; }
   --common-hover: #30304a;
   --overlay: rgba(4,7,11,.62);
 }
-.topbar { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
+.topbar { display: flex; flex: 0 0 auto; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
 .eyebrow { margin: 0 0 7px; color: var(--accent); font-size: 11px; font-weight: 800; letter-spacing: .16em; }
 h1 { margin: 0; font-size: clamp(34px, 5vw, 50px); line-height: 1; letter-spacing: -.055em; }
 .subtitle { margin: 11px 0 0; color: var(--muted); font-size: 14px; }
@@ -943,7 +1137,7 @@ h1 { margin: 0; font-size: clamp(34px, 5vw, 50px); line-height: 1; letter-spacin
 .refresh-icon { font-size: 19px; }
 .spinning { animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px; }
+.stats { display: grid; flex: 0 0 auto; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px; }
 .stat-card { position: relative; overflow: hidden; min-height: 98px; padding: 17px 20px; border: 1px solid var(--border); border-radius: 16px; background: var(--panel); box-shadow: 0 8px 30px rgba(39,64,52,.05); }
 .stat-card::after { position: absolute; right: -22px; bottom: -36px; width: 90px; height: 90px; border-radius: 50%; background: #dcebe3; content: ""; }
 .stat-card.common::after { background: #e9dfbd; }
@@ -951,7 +1145,7 @@ h1 { margin: 0; font-size: clamp(34px, 5vw, 50px); line-height: 1; letter-spacin
 .stat-card.system::after { background: #dae4ef; }
 .stat-card span { display: block; margin-bottom: 8px; color: #748079; font-size: 12px; font-weight: 650; }
 .stat-card strong { font-size: 30px; line-height: 1; }
-.panel { overflow: hidden; border: 1px solid var(--border); border-radius: 18px; background: var(--panel); box-shadow: 0 18px 50px rgba(42,68,55,.08); }
+.panel { display: flex; flex: 1 1 auto; min-height: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 18px; background: var(--panel); box-shadow: 0 18px 50px rgba(42,68,55,.08); flex-direction: column; }
 .toolbar { display: flex; align-items: center; gap: 10px; padding: 14px 16px 10px; }
 .search { display: flex; flex: 1; align-items: center; gap: 9px; min-width: 230px; padding: 0 13px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-soft); }
 .search span { color: #728078; font-size: 20px; }
@@ -964,11 +1158,18 @@ h1 { margin: 0; font-size: clamp(34px, 5vw, 50px); line-height: 1; letter-spacin
 .favorite-controls, .sub-toolbar-actions { display: flex; align-items: center; gap: 10px; }
 .add-favorite-button { border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px; color: var(--accent); background: var(--panel-soft); font-size: 10px; font-weight: 750; cursor: pointer; }
 .sort-status { padding-right: 10px; border-right: 1px solid var(--border); }
-.favorite-list { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; padding: 9px 17px; border-bottom: 1px solid var(--row-border); background: var(--panel-soft); }
-.favorite-list-label { color: var(--muted); font-size: 10px; font-weight: 750; }
-.favorite-chip { display: inline-flex; align-items: center; gap: 5px; border-radius: 99px; padding: 5px 7px 5px 9px; color: var(--accent); background: var(--accent-soft); font-size: 10px; font-weight: 700; }
-.favorite-chip button { display: grid; place-items: center; width: 17px; height: 17px; border: 0; border-radius: 50%; padding: 0; color: inherit; background: transparent; cursor: pointer; }
-.favorite-chip button:hover { background: rgba(0,0,0,.08); }
+.favorite-service-panel { flex: 0 0 auto; border-bottom: 1px solid var(--row-border); background: var(--panel-soft); }
+.favorite-service-heading { display: flex; align-items: center; justify-content: space-between; padding: 8px 16px 6px; }
+.favorite-service-heading div { display: flex; align-items: baseline; gap: 8px; }
+.favorite-service-heading strong { font-size: 10px; }
+.favorite-service-heading span { color: var(--muted); font-size: 9px; }
+.favorite-service-heading button { border: 0; padding: 3px 7px; color: var(--accent); background: transparent; font-size: 9px; font-weight: 750; cursor: pointer; }
+.favorite-service-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: 92px; padding: 0 12px 8px; overflow: auto; gap: 6px; }
+.favorite-service-row { display: grid; align-items: center; grid-template-columns: minmax(90px, 1fr) 58px 86px 38px; gap: 8px; min-width: 0; border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; background: var(--panel); font-size: 9px; }
+.favorite-service-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.favorite-status { color: var(--muted); }
+.favorite-status.active { color: var(--accent); font-weight: 750; }
+.favorite-service-row button { border: 0; padding: 2px; color: #a84a43; background: transparent; font-size: 9px; cursor: pointer; }
 .auto-refresh { display: flex; align-items: center; gap: 8px; border: 0; padding: 5px 2px; color: #6b7770; background: transparent; cursor: pointer; }
 .switch { position: relative; width: 34px; height: 19px; border-radius: 99px; background: #cbd4cf; transition: background .2s; }
 .switch i { position: absolute; top: 3px; left: 3px; width: 13px; height: 13px; border-radius: 50%; background: white; transition: transform .2s; }
@@ -976,13 +1177,15 @@ h1 { margin: 0; font-size: clamp(34px, 5vw, 50px); line-height: 1; letter-spacin
 .auto-refresh.active .switch i { transform: translateX(15px); }
 .error-banner { display: flex; justify-content: space-between; padding: 11px 16px; color: #8e332d; background: #fff0ee; }
 .error-banner button { border: 0; color: #8e332d; background: transparent; font-weight: 700; cursor: pointer; }
-.table-wrap { position: relative; min-height: 320px; max-height: calc(100vh - 382px); overflow: auto; }
+.table-wrap { position: relative; flex: 1 1 auto; min-height: 130px; overflow: auto; overscroll-behavior: contain; }
 table { width: 100%; border-collapse: collapse; }
 th { position: sticky; top: 0; z-index: 1; padding: 11px 15px; color: var(--muted); background: var(--panel-soft); font-size: 10px; font-weight: 750; letter-spacing: .05em; text-align: left; text-transform: uppercase; }
 .sort-button { display: inline-flex; align-items: center; gap: 4px; border: 0; padding: 0; color: inherit; background: transparent; font-size: inherit; font-weight: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; }
 .sort-button span { font-size: 12px; }
 .sort-button.active { color: var(--accent); }
 td { padding: 11px 15px; border-top: 1px solid var(--row-border); font-size: 12px; }
+.compact-rows td { padding-top: 7px; padding-bottom: 7px; }
+.compact-rows .service-cell span, .compact-rows .process-cell span { margin-top: 1px; }
 tbody tr { cursor: default; }
 tbody tr:hover { background: var(--row-hover); }
 tbody tr.common-row { background: var(--common-row); }
@@ -1039,7 +1242,7 @@ tbody tr.pinned-row td:first-child { box-shadow: inset 3px 0 var(--accent); }
 .favorite-dialog input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .form-error { color: #b4453e; font-size: 11px; }
 .primary-button { color: white; background: var(--accent); }
-.settings-dialog { width: min(560px, 100%); padding: 0; overflow: hidden; }
+.settings-dialog { width: min(580px, 100%); max-height: min(760px, calc(100vh - 40px)); padding: 0; overflow: auto; }
 .settings-heading { display: flex; align-items: flex-start; justify-content: space-between; padding: 24px 25px 18px; border-bottom: 1px solid var(--row-border); }
 .settings-heading .eyebrow { margin-bottom: 5px; }
 .settings-heading h2 { margin: 0; font-size: 25px; }
@@ -1063,6 +1266,17 @@ tbody tr.pinned-row td:first-child { box-shadow: inset 3px 0 var(--accent); }
 .ocean-preview { background: linear-gradient(135deg, #eaf2f8 0 58%, #176d9c 58%); }
 .midnight-preview { background: linear-gradient(135deg, #10151d 0 58%, #7768e8 58%); }
 .dark-skin-note { grid-column: 1 / -1; }
+.setting-rows { display: grid; gap: 8px; margin-top: 14px; }
+.setting-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; border: 1px solid var(--border); border-radius: 11px; padding: 10px 12px; background: var(--panel-soft); }
+.setting-row > span { display: flex; flex-direction: column; gap: 3px; }
+.setting-row strong { font-size: 11px; }
+.setting-row small { color: var(--muted); font-size: 9px; }
+.setting-row select { min-width: 88px; border: 1px solid var(--border); border-radius: 8px; outline: 0; padding: 7px 9px; color: var(--text); background: var(--panel); font-size: 10px; }
+.setting-row select:disabled { opacity: .45; }
+.setting-switch { position: relative; flex: 0 0 auto; width: 38px; height: 22px; border: 0; border-radius: 99px; padding: 0; background: #c5ceca; cursor: pointer; transition: background .2s; }
+.setting-switch i { position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: white; box-shadow: 0 1px 3px rgba(0,0,0,.18); transition: transform .2s; }
+.setting-switch.active { background: var(--accent); }
+.setting-switch.active i { transform: translateX(16px); }
 .settings-footer { display: flex; align-items: center; justify-content: space-between; padding: 15px 25px; color: var(--muted); font-size: 10px; background: var(--panel-soft); }
 .settings-footer button { border: 0; border-radius: 9px; padding: 9px 18px; cursor: pointer; }
 .toast { position: fixed; left: 50%; bottom: 28px; z-index: 80; transform: translateX(-50%); border-radius: 10px; padding: 11px 16px; color: white; background: var(--accent); box-shadow: 0 10px 30px rgba(20,35,27,.25); font-size: 12px; }
@@ -1077,14 +1291,20 @@ tbody tr.pinned-row td:first-child { box-shadow: inset 3px 0 var(--accent); }
 .app-shell[data-theme="midnight"] .empty-state,
 .app-shell[data-theme="midnight"] .empty-state strong { color: var(--muted); }
 @media (max-width: 950px) {
-  .app-shell { padding: 26px 18px 20px; }
+  .app-shell { padding: 22px 18px 16px; }
+  .topbar { margin-bottom: 16px; }
+  h1 { font-size: 38px; }
+  .subtitle { margin-top: 7px; }
   .stats { grid-template-columns: repeat(2,1fr); }
+  .stat-card { min-height: 74px; padding: 13px 16px; }
+  .stat-card strong { font-size: 24px; }
   .toolbar { flex-wrap: wrap; }
   .search { flex-basis: 100%; }
   .topbar { align-items: flex-start; }
   .header-actions { align-items: flex-end; flex-direction: column-reverse; }
   .sub-toolbar { align-items: flex-start; flex-direction: column; }
   .sub-toolbar-actions { width: 100%; justify-content: space-between; }
+  .favorite-service-list { grid-template-columns: 1fr; max-height: 82px; }
   .panel-footer span:first-child { display: none; }
 }
 @media (max-width: 620px) {

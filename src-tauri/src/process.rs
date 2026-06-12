@@ -43,10 +43,13 @@ pub fn terminate_process(
     expected_process_name: &str,
     expected_process_path: &str,
 ) -> Result<TerminateResult, TerminateError> {
+    // PID 0 and 1 are always protected, regardless of ownership or path.
     if pid <= 1 {
         return Err(TerminateError::InvalidPid);
     }
 
+    // Re-read the live process immediately before termination. This prevents a
+    // stale frontend row from terminating an unrelated process after PID reuse.
     let current_uid = current_uid()?;
     let (_, process) = read_process(pid)?;
     if process.path != expected_process_path {
@@ -61,6 +64,8 @@ pub fn terminate_process(
         return Err(TerminateError::PermissionDenied);
     }
 
+    // Use the fixed /bin/kill executable directly. Do not introduce a shell or
+    // accept a signal name from the frontend without a separate safety review.
     let output = Command::new(KILL_PATH)
         .args(["-TERM", &pid.to_string()])
         .output()

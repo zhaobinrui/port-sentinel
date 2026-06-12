@@ -6,6 +6,11 @@ use std::process::Command;
 const LSOF_PATH: &str = "/usr/sbin/lsof";
 const PS_PATH: &str = "/bin/ps";
 
+/// Complete port record returned to the frontend.
+///
+/// Keep security-relevant fields such as `can_terminate` derived on the Rust
+/// side. The frontend may decorate service names, but it must not grant process
+/// permissions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PortInfo {
@@ -50,9 +55,13 @@ impl fmt::Display for ScanError {
 
 #[cfg(target_os = "macos")]
 pub fn scan_ports() -> Result<Vec<PortInfo>, ScanError> {
+    // Use fixed executable paths and fixed argument lists. Never accept a shell
+    // command or arbitrary lsof arguments from the frontend.
     let mut records = run_lsof(&["-nP", "-iTCP", "-sTCP:LISTEN", "-FpcPnT"])?;
     records.extend(run_lsof(&["-nP", "-iUDP", "-FpcPnT"])?);
 
+    // lsof gives socket ownership, while ps supplies UID and executable path.
+    // Query all discovered PIDs in one call to avoid an external process per row.
     let pids = records
         .iter()
         .map(|record| record.pid)
@@ -68,6 +77,8 @@ pub fn scan_ports() -> Result<Vec<PortInfo>, ScanError> {
         })
         .collect::<Vec<_>>();
 
+    // UDP and wildcard listeners can be repeated in lsof output. Deduplicate
+    // fully enriched records before applying the default stable ordering.
     let mut seen = HashSet::new();
     ports.retain(|port| seen.insert(port.clone()));
     ports.sort_by(|left, right| {
@@ -164,6 +175,8 @@ fn enrich_record(record: PortRecord, process: Option<&ProcessInfo>, current_uid:
         service_category,
         service_name: known_service.map(|service| service.name.to_owned()),
         is_common_service: known_service.is_some(),
+        // This is only an early UI decision. process::terminate_process repeats
+        // all checks immediately before SIGTERM to prevent PID reuse races.
         can_terminate: record.pid > 1
             && uid == Some(current_uid)
             && service_category == ServiceCategory::LocalService,
@@ -190,6 +203,8 @@ fn category_priority(category: ServiceCategory) -> u8 {
 }
 
 fn known_service(port: u16) -> Option<KnownService> {
+    // Order here controls backend default priority. Manual frontend favorites
+    // are applied separately and always take precedence in the displayed list.
     let service = match port {
         5432 => KnownService::new("PostgreSQL", 0),
         3306 => KnownService::new("MySQL", 1),
@@ -245,6 +260,8 @@ pub struct ProcessInfo {
 }
 
 fn parse_lsof(output: &str) -> Vec<PortRecord> {
+    // lsof -F is a stateful field stream: process fields stay active while file
+    // fields change. Flush the previous file whenever a new p/f record begins.
     let mut ports = Vec::new();
     let mut process = ProcessFields::default();
     let mut file = FileFields::default();
@@ -319,6 +336,8 @@ fn parse_processes(output: &str) -> HashMap<u32, ProcessInfo> {
 }
 
 fn parse_endpoint(endpoint: &str) -> Option<(String, u16)> {
+    // Connected sockets include "local->remote"; only the local endpoint is
+    // relevant. rsplit_once also preserves IPv6 addresses before the last colon.
     let local = endpoint.split("->").next()?;
     let (address, port) = local.rsplit_once(':')?;
     let port = port.parse().ok()?;
